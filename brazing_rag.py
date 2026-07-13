@@ -14,24 +14,40 @@ from pypdf import PdfReader
 # Configuration
 # ============================================================
 
+# IMPORTANT:
+# Change this path when the PDF is stored in a different location.
+# The r before the string makes it a raw Windows path so that
+# backslashes such as \U are not treated as special characters.
 PDF_PATH = Path(
     r"C:\Users\user\Desktop\refDocument\stdDoc.pdf"
 )
 
+# Ollama normally runs locally on port 11434.
 OLLAMA_URL = "http://localhost:11434"
 
-# Use a responsive installed Ollama chat model by default.
-# Override with: set OLLAMA_CHAT_MODEL=qwen3:8b
+# Chat model used to generate the final answer.
+# The environment variable lets you change the model without
+# modifying this Python file.
+# Windows Command Prompt example:
+#   set OLLAMA_CHAT_MODEL=qwen3:8b
 CHAT_MODEL = os.getenv("OLLAMA_CHAT_MODEL", "llama3.2:latest")
 
-# Embedding model used to search the document
+# Embedding model used to convert document text and questions
+# into vectors for semantic similarity searching.
 EMBEDDING_MODEL = "embeddinggemma"
 
-# Saved local document index
+# The generated document index is saved beside this Python file.
+# Saving the index avoids rebuilding all PDF embeddings every time.
 INDEX_FILE = Path(__file__).with_name("brazing_document_index.json")
 
+# Number of characters placed in each document chunk.
 CHUNK_SIZE = 1200
+
+# Number of characters repeated between neighbouring chunks.
+# Overlap helps prevent information at a chunk boundary from being lost.
 CHUNK_OVERLAP = 200
+
+# Number of the most relevant chunks passed to the chat model.
 TOP_K = 5
 
 
@@ -41,19 +57,28 @@ TOP_K = 5
 
 def extract_pdf_text(pdf_path: Path) -> list[dict]:
     """
-    Extract text page by page from the PDF.
+    Extract readable text page by page from the PDF.
+
+    Returns a list such as:
+    [
+        {"page": 1, "text": "Page-one text..."},
+        {"page": 2, "text": "Page-two text..."},
+    ]
     """
 
+    # Stop early and show a useful error if the configured PDF is missing.
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF file not found:\n{pdf_path}")
 
     reader = PdfReader(str(pdf_path))
     pages: list[dict] = []
 
+    # enumerate(..., start=1) makes the page number match the PDF viewer.
     for page_number, page in enumerate(reader.pages, start=1):
         text = page.extract_text() or ""
         text = clean_text(text)
 
+        # Ignore pages that contain no readable text.
         if text:
             pages.append(
                 {
@@ -62,6 +87,8 @@ def extract_pdf_text(pdf_path: Path) -> list[dict]:
                 }
             )
 
+    # pypdf cannot extract text from many scanned-image PDFs.
+    # Such documents normally need OCR before this program can index them.
     if not pages:
         raise ValueError(
             "No readable text was found in the PDF. "
@@ -73,12 +100,13 @@ def extract_pdf_text(pdf_path: Path) -> list[dict]:
 
 def clean_text(text: str) -> str:
     """
-    Remove unnecessary spaces and blank lines.
+    Remove repeated spaces and empty lines from extracted PDF text.
     """
 
     lines = []
 
     for line in text.splitlines():
+        # split() removes repeated whitespace; join() restores single spaces.
         cleaned_line = " ".join(line.split())
 
         if cleaned_line:
@@ -89,7 +117,10 @@ def clean_text(text: str) -> str:
 
 def split_into_chunks(pages: list[dict]) -> list[dict]:
     """
-    Split each PDF page into overlapping text chunks.
+    Split every PDF page into overlapping text chunks.
+
+    Smaller chunks make semantic search more accurate because each
+    chunk usually covers one limited topic rather than an entire PDF.
     """
 
     chunks: list[dict] = []
@@ -114,9 +145,12 @@ def split_into_chunks(pages: list[dict]) -> list[dict]:
                     }
                 )
 
+            # Stop when the final part of the page has been processed.
             if end >= len(text):
                 break
 
+            # Move backwards by CHUNK_OVERLAP so that the next chunk
+            # repeats a small part of the previous chunk.
             start = end - CHUNK_OVERLAP
             chunk_number += 1
 
@@ -129,10 +163,11 @@ def split_into_chunks(pages: list[dict]) -> list[dict]:
 
 def check_ollama() -> None:
     """
-    Confirm that the Ollama server is available.
+    Confirm that the local Ollama server is running and reachable.
     """
 
     try:
+        # /api/tags returns the list of locally installed Ollama models.
         response = requests.get(
             f"{OLLAMA_URL}/api/tags",
             timeout=10,
@@ -148,8 +183,10 @@ def check_ollama() -> None:
 
 def create_embeddings(texts: list[str]) -> list[list[float]]:
     """
-    Create embeddings through Ollama's /api/embed endpoint.
-    The API accepts multiple input texts in one request.
+    Convert one or more text strings into numerical embedding vectors.
+
+    The same embedding model must be used for both document chunks
+    and user questions so their vectors can be compared correctly.
     """
 
     response = requests.post(
@@ -161,6 +198,7 @@ def create_embeddings(texts: list[str]) -> list[list[float]]:
         timeout=300,
     )
 
+    # Raise an exception for HTTP errors such as 404 or 500.
     response.raise_for_status()
     result = response.json()
 
@@ -176,9 +214,11 @@ def create_embeddings(texts: list[str]) -> list[list[float]]:
 
 def ask_ollama(question: str, context: str) -> str:
     """
-    Ask Ollama using only the retrieved document context.
+    Ask the Ollama chat model to answer using retrieved PDF context only.
     """
 
+    # This system prompt limits the model to the supplied document content.
+    # It reduces hallucination but does not completely guarantee accuracy.
     system_prompt = """
 You are a technical assistant specialising in the document
 "Standard Document For Brazing Framework and CAPA Analysis".
@@ -197,6 +237,8 @@ Rules:
 6. Keep the answer clear and suitable for technicians and engineers.
 """
 
+    # The retrieved document chunks and user's question are combined
+    # into one prompt before being sent to the chat model.
     user_prompt = f"""
 DOCUMENT CONTEXT
 ================
@@ -223,10 +265,14 @@ Answer the question using only the document context above.
                     "content": user_prompt,
                 },
             ],
+            # False means Ollama returns one complete JSON response.
             "stream": False,
+            # Disable visible reasoning for models that support this option.
             "think": False,
             "options": {
+                # Low temperature makes answers more consistent and factual.
                 "temperature": 0.1,
+                # Maximum approximate number of tokens generated.
                 "num_predict": 700,
             },
         },
@@ -240,6 +286,7 @@ Answer the question using only the document context above.
     answer = message.get("content", "").strip()
     thinking = message.get("thinking", "").strip()
 
+    # Some reasoning models may return content only in the thinking field.
     if not answer and thinking:
         answer = thinking
 
@@ -257,8 +304,10 @@ Answer the question using only the document context above.
 
 def build_document_index() -> list[dict]:
     """
-    Extract, split and embed the PDF.
-    Save the resulting index locally.
+    Read the PDF, split it into chunks, create embeddings and save them.
+
+    This operation can take time, but it normally only runs during the
+    first launch or when the index must be rebuilt.
     """
 
     print("\nReading PDF...")
@@ -271,6 +320,7 @@ def build_document_index() -> list[dict]:
     print(f"Created {len(chunks)} document chunks.")
     print("Creating embeddings...")
 
+    # Process chunks in batches instead of sending the entire PDF at once.
     batch_size = 20
     all_embeddings: list[list[float]] = []
 
@@ -283,6 +333,7 @@ def build_document_index() -> list[dict]:
 
         completed = min(start + batch_size, len(chunks))
 
+        # end="\r" rewrites the same console line to show progress.
         print(
             f"Embedded {completed}/{len(chunks)} chunks",
             end="\r",
@@ -290,9 +341,11 @@ def build_document_index() -> list[dict]:
 
     print()
 
+    # Attach each generated vector to its matching chunk.
     for chunk, embedding in zip(chunks, all_embeddings):
         chunk["embedding"] = embedding
 
+    # Save metadata so the program can detect important configuration changes.
     index_data = {
         "pdf_path": str(PDF_PATH),
         "embedding_model": EMBEDDING_MODEL,
@@ -309,9 +362,10 @@ def build_document_index() -> list[dict]:
 
 def load_document_index() -> list[dict]:
     """
-    Load an existing index or rebuild it when necessary.
+    Load a saved index or automatically rebuild it when required.
     """
 
+    # The first program run will not have an index file yet.
     if not INDEX_FILE.exists():
         return build_document_index()
 
@@ -322,10 +376,12 @@ def load_document_index() -> list[dict]:
         saved_pdf_path = index_data.get("pdf_path")
         saved_embedding_model = index_data.get("embedding_model")
 
+        # Rebuild if the code is now pointing to another PDF.
         if saved_pdf_path != str(PDF_PATH):
             print("PDF path has changed. Rebuilding the index.")
             return build_document_index()
 
+        # Embeddings from different models should not be mixed.
         if saved_embedding_model != EMBEDDING_MODEL:
             print("Embedding model has changed. Rebuilding the index.")
             return build_document_index()
@@ -341,6 +397,7 @@ def load_document_index() -> list[dict]:
         return chunks
 
     except (json.JSONDecodeError, OSError, KeyError):
+        # If the JSON file is damaged or unreadable, generate a clean index.
         print("The saved index is invalid. Rebuilding it.")
         return build_document_index()
 
@@ -354,7 +411,9 @@ def cosine_similarity(
     vector_b: list[float],
 ) -> float:
     """
-    Calculate cosine similarity between two embeddings.
+    Calculate similarity between two embedding vectors.
+
+    A larger score means the two pieces of text are more semantically related.
     """
 
     array_a = np.asarray(vector_a, dtype=np.float32)
@@ -362,6 +421,7 @@ def cosine_similarity(
 
     denominator = np.linalg.norm(array_a) * np.linalg.norm(array_b)
 
+    # Prevent division by zero for an invalid or empty vector.
     if denominator == 0:
         return 0.0
 
@@ -374,13 +434,15 @@ def search_document(
     top_k: int = TOP_K,
 ) -> list[dict]:
     """
-    Find the document chunks most closely related to the question.
+    Find the document chunks most closely related to the user's question.
     """
 
+    # Convert the user question into a vector using the same embedding model.
     question_embedding = create_embeddings([question])[0]
 
     scored_chunks = []
 
+    # Compare the question vector with every saved document vector.
     for chunk in chunks:
         similarity = cosine_similarity(
             question_embedding,
@@ -396,22 +458,25 @@ def search_document(
             }
         )
 
+    # Highest similarity scores should appear first.
     scored_chunks.sort(
         key=lambda item: item["score"],
         reverse=True,
     )
 
+    # Return only the best-matching chunks.
     return scored_chunks[:top_k]
 
 
 def create_context(results: list[dict]) -> str:
     """
-    Format retrieved sections for the language model.
+    Format retrieved chunks into a readable context for the chat model.
     """
 
     context_sections = []
 
     for result in results:
+        # Include page and section labels so the model can cite the source page.
         section = (
             f"[PDF Page {result['page']}, "
             f"Section {result['chunk']}]\n"
@@ -431,7 +496,10 @@ def create_context(results: list[dict]) -> str:
 
 def is_brazing_document_question(question: str) -> bool:
     """
-    Decide whether a question should be sent to the Brazing RAG system.
+    Check whether the question appears related to the brazing document.
+
+    This is a simple keyword filter. It prevents unrelated questions from
+    being sent to the RAG search and language model.
     """
 
     keywords = [
@@ -450,6 +518,7 @@ def is_brazing_document_question(question: str) -> bool:
         "non-conformance",
     ]
 
+    # Lowercase matching makes the check case-insensitive.
     normalized_question = question.lower()
 
     return any(
@@ -463,11 +532,18 @@ def is_brazing_document_question(question: str) -> bool:
 # ============================================================
 
 def main() -> None:
+    """
+    Start the command-line Brazing RAG assistant.
+    """
+
     print("=" * 65)
     print("Brazing Framework and CAPA Analysis Assistant")
     print("=" * 65)
 
+    # Verify Ollama before loading or creating embeddings.
     check_ollama()
+
+    # Load the saved index, or build it automatically on the first run.
     chunks = load_document_index()
 
     print("\nAsk a question about the Brazing Framework document.")
@@ -475,9 +551,11 @@ def main() -> None:
     print("Type 'reindex' to rebuild the PDF index.\n")
     print(f"Using Ollama chat model: {CHAT_MODEL}\n")
 
+    # Continue accepting questions until the user enters exit or quit.
     while True:
         question = input("You: ").strip()
 
+        # Ignore an empty input and ask again.
         if not question:
             continue
 
@@ -485,10 +563,12 @@ def main() -> None:
             print("Assistant: Goodbye.")
             break
 
+        # Rebuild the embeddings after changing the PDF content.
         if question.lower() == "reindex":
             chunks = build_document_index()
             continue
 
+        # Reject questions that do not contain any configured keywords.
         if not is_brazing_document_question(question):
             print(
                 "\nAssistant: This assistant is configured only for "
@@ -498,15 +578,20 @@ def main() -> None:
             continue
 
         try:
+            # Step 1: Retrieve the most relevant PDF chunks.
             print("\nSearching document sections...")
             results = search_document(question, chunks)
+
+            # Step 2: Format those chunks as context for the language model.
             context = create_context(results)
 
+            # Step 3: Ask Ollama to answer using only the retrieved context.
             print(f"Asking Ollama ({CHAT_MODEL})...")
             answer = ask_ollama(question, context)
 
             print(f"\nAssistant:\n{answer}\n")
 
+            # Display retrieval scores for checking and troubleshooting.
             print("Retrieved document sections:")
 
             for result in results:
@@ -518,19 +603,25 @@ def main() -> None:
             print()
 
         except requests.RequestException as error:
+            # Handles HTTP and connection errors from the Ollama API.
             print(f"\nOllama API error: {error}\n")
 
         except Exception as error:
+            # Prevents one failed question from immediately closing the app.
             print(f"\nError: {error}\n")
 
 
+# This condition prevents main() from running if this file is imported
+# into another Python module. It runs only when this file is executed directly.
 if __name__ == "__main__":
     try:
         main()
 
     except KeyboardInterrupt:
+        # Allows the user to stop the program safely with Ctrl+C.
         print("\nProgram stopped.")
 
     except Exception as error:
+        # Handles startup errors such as a missing PDF or unavailable Ollama.
         print(f"\nStartup error: {error}")
         sys.exit(1)
