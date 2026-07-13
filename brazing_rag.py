@@ -15,11 +15,11 @@ from pypdf import PdfReader
 # ============================================================
 
 # IMPORTANT:
-# Change this path when the PDF is stored in a different location.
-# The r before the string makes it a raw Windows path so that
-# backslashes such as \U are not treated as special characters.
-PDF_PATH = Path(
-    r"C:\Users\user\Desktop\refDocument\stdDoc.pdf"
+# Store all reference PDFs in this folder. The assistant will index every
+# .pdf file in the folder and rebuild the index when files are added,
+# removed or changed.
+PDF_FOLDER = Path(
+    r"C:\Users\user\Desktop\refDocument"
 )
 
 # Ollama normally runs locally on port 11434.
@@ -55,6 +55,53 @@ TOP_K = 5
 # PDF processing
 # ============================================================
 
+def discover_pdf_files() -> list[Path]:
+    """
+    Find every PDF file in the configured reference folder.
+    """
+
+    if not PDF_FOLDER.exists():
+        raise FileNotFoundError(f"PDF folder not found:\n{PDF_FOLDER}")
+
+    if not PDF_FOLDER.is_dir():
+        raise NotADirectoryError(f"PDF path is not a folder:\n{PDF_FOLDER}")
+
+    pdf_files = sorted(
+        path
+        for path in PDF_FOLDER.glob("*.pdf")
+        if path.is_file()
+    )
+
+    if not pdf_files:
+        raise FileNotFoundError(
+            "No PDF files were found in the reference folder:\n"
+            f"{PDF_FOLDER}"
+        )
+
+    return pdf_files
+
+
+def build_pdf_fingerprint(pdf_files: list[Path]) -> list[dict]:
+    """
+    Create metadata used to detect when the reference folder changed.
+    """
+
+    fingerprint = []
+
+    for pdf_path in pdf_files:
+        stat = pdf_path.stat()
+        fingerprint.append(
+            {
+                "name": pdf_path.name,
+                "path": str(pdf_path),
+                "size": stat.st_size,
+                "modified": stat.st_mtime,
+            }
+        )
+
+    return fingerprint
+
+
 def extract_pdf_text(pdf_path: Path) -> list[dict]:
     """
     Extract readable text page by page from the PDF.
@@ -82,6 +129,7 @@ def extract_pdf_text(pdf_path: Path) -> list[dict]:
         if text:
             pages.append(
                 {
+                    "source": pdf_path.name,
                     "page": page_number,
                     "text": text,
                 }
@@ -126,6 +174,7 @@ def split_into_chunks(pages: list[dict]) -> list[dict]:
     chunks: list[dict] = []
 
     for page_data in pages:
+        source = page_data["source"]
         page_number = page_data["page"]
         text = page_data["text"]
 
@@ -139,6 +188,7 @@ def split_into_chunks(pages: list[dict]) -> list[dict]:
             if chunk_text:
                 chunks.append(
                     {
+                        "source": source,
                         "page": page_number,
                         "chunk": chunk_number,
                         "text": chunk_text,
@@ -220,8 +270,8 @@ def ask_ollama(question: str, context: str) -> str:
     # This system prompt limits the model to the supplied document content.
     # It reduces hallucination but does not completely guarantee accuracy.
     system_prompt = """
-You are a technical assistant specialising in the document
-"Standard Document For Brazing Framework and CAPA Analysis".
+You are a technical assistant specialising in the reference documents
+for Brazing Framework and CAPA Analysis.
 
 Rules:
 
@@ -229,7 +279,7 @@ Rules:
 2. Do not invent standards, limits, procedures, measurements or requirements.
 3. If the answer is not contained in the provided context, say:
    "I cannot find this information in the Brazing Framework and CAPA Analysis document."
-4. Mention the relevant PDF page number whenever possible.
+4. Mention the relevant source document and PDF page number whenever possible.
 5. Clearly separate:
    - Document requirement
    - Explanation
@@ -304,18 +354,24 @@ Answer the question using only the document context above.
 
 def build_document_index() -> list[dict]:
     """
-    Read the PDF, split it into chunks, create embeddings and save them.
+    Read the PDFs, split them into chunks, create embeddings and save them.
 
     This operation can take time, but it normally only runs during the
     first launch or when the index must be rebuilt.
     """
 
-    print("\nReading PDF...")
-    pages = extract_pdf_text(PDF_PATH)
+    pdf_files = discover_pdf_files()
+    pdf_fingerprint = build_pdf_fingerprint(pdf_files)
+    all_pages: list[dict] = []
 
-    print(f"Extracted text from {len(pages)} pages.")
+    print(f"\nReading {len(pdf_files)} PDF file(s)...")
 
-    chunks = split_into_chunks(pages)
+    for pdf_path in pdf_files:
+        pages = extract_pdf_text(pdf_path)
+        all_pages.extend(pages)
+        print(f"  {pdf_path.name}: extracted {len(pages)} readable page(s).")
+
+    chunks = split_into_chunks(all_pages)
 
     print(f"Created {len(chunks)} document chunks.")
     print("Creating embeddings...")
@@ -347,7 +403,8 @@ def build_document_index() -> list[dict]:
 
     # Save metadata so the program can detect important configuration changes.
     index_data = {
-        "pdf_path": str(PDF_PATH),
+        "pdf_folder": str(PDF_FOLDER),
+        "pdf_files": pdf_fingerprint,
         "embedding_model": EMBEDDING_MODEL,
         "chunks": chunks,
     }
@@ -360,7 +417,7 @@ def build_document_index() -> list[dict]:
     return chunks
 
 
-def load_document_index() -> list[dict]:
+def load_document_index(verbose: bool = True) -> list[dict]:
     """
     Load a saved index or automatically rebuild it when required.
     """
@@ -373,12 +430,20 @@ def load_document_index() -> list[dict]:
         with INDEX_FILE.open("r", encoding="utf-8") as file:
             index_data = json.load(file)
 
-        saved_pdf_path = index_data.get("pdf_path")
+        pdf_files = discover_pdf_files()
+        current_pdf_fingerprint = build_pdf_fingerprint(pdf_files)
+        saved_pdf_folder = index_data.get("pdf_folder")
+        saved_pdf_fingerprint = index_data.get("pdf_files")
         saved_embedding_model = index_data.get("embedding_model")
 
-        # Rebuild if the code is now pointing to another PDF.
-        if saved_pdf_path != str(PDF_PATH):
-            print("PDF path has changed. Rebuilding the index.")
+        # Rebuild if the code is now pointing to another reference folder.
+        if saved_pdf_folder != str(PDF_FOLDER):
+            print("PDF folder has changed. Rebuilding the index.")
+            return build_document_index()
+
+        # Rebuild if PDFs were added, removed, renamed or modified.
+        if saved_pdf_fingerprint != current_pdf_fingerprint:
+            print("Reference PDF files changed. Rebuilding the index.")
             return build_document_index()
 
         # Embeddings from different models should not be mixed.
@@ -392,7 +457,8 @@ def load_document_index() -> list[dict]:
             print("The saved index is empty. Rebuilding it.")
             return build_document_index()
 
-        print(f"Loaded {len(chunks)} chunks from the saved index.")
+        if verbose:
+            print(f"Loaded {len(chunks)} chunks from the saved index.")
 
         return chunks
 
@@ -451,6 +517,7 @@ def search_document(
 
         scored_chunks.append(
             {
+                "source": chunk["source"],
                 "page": chunk["page"],
                 "chunk": chunk["chunk"],
                 "text": chunk["text"],
@@ -478,7 +545,7 @@ def create_context(results: list[dict]) -> str:
     for result in results:
         # Include page and section labels so the model can cite the source page.
         section = (
-            f"[PDF Page {result['page']}, "
+            f"[{result['source']}, Page {result['page']}, "
             f"Section {result['chunk']}]\n"
             f"{result['text']}"
         )
@@ -546,7 +613,7 @@ def main() -> None:
     # Load the saved index, or build it automatically on the first run.
     chunks = load_document_index()
 
-    print("\nAsk a question about the Brazing Framework document.")
+    print("\nAsk a question about the Brazing Framework reference documents.")
     print("Type 'exit' to close the program.")
     print("Type 'reindex' to rebuild the PDF index.\n")
     print(f"Using Ollama chat model: {CHAT_MODEL}\n")
@@ -563,7 +630,7 @@ def main() -> None:
             print("Assistant: Goodbye.")
             break
 
-        # Rebuild the embeddings after changing the PDF content.
+        # Rebuild the embeddings after changing the PDF folder content.
         if question.lower() == "reindex":
             chunks = build_document_index()
             continue
@@ -573,11 +640,15 @@ def main() -> None:
             print(
                 "\nAssistant: This assistant is configured only for "
                 "questions concerning the Brazing Framework and "
-                "CAPA Analysis document.\n"
+                "CAPA Analysis reference documents.\n"
             )
             continue
 
         try:
+            # Refresh the index if PDFs were added, removed or changed while
+            # the assistant was already running.
+            chunks = load_document_index(verbose=False)
+
             # Step 1: Retrieve the most relevant PDF chunks.
             print("\nSearching document sections...")
             results = search_document(question, chunks)
@@ -596,7 +667,8 @@ def main() -> None:
 
             for result in results:
                 print(
-                    f"  Page {result['page']} | "
+                    f"  {result['source']} | "
+                    f"Page {result['page']} | "
                     f"Similarity: {result['score']:.3f}"
                 )
 
